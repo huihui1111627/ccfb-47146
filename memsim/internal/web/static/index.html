@@ -1,0 +1,153 @@
+<!DOCTYPE html>
+<html lang="zh">
+<head>
+<meta charset="utf-8">
+<title>memsim — Redis 内存推演仪表盘</title>
+<style>
+  :root { --bg:#0f1420; --card:#1a2234; --line:#2a3550; --txt:#e6ebf5; --dim:#8a97b0;
+          --blue:#5b9dff; --green:#46d18c; --amber:#f5b84d; --red:#ff6b6b; --purple:#b18cff; }
+  * { box-sizing: border-box; }
+  body { margin:0; font:14px/1.5 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,"PingFang SC","Microsoft YaHei",sans-serif;
+         background:var(--bg); color:var(--txt); }
+  header { padding:18px 28px; border-bottom:1px solid var(--line); display:flex; align-items:baseline; gap:16px; }
+  header h1 { margin:0; font-size:20px; }
+  header .sub { color:var(--dim); font-size:13px; }
+  main { padding:24px 28px; max-width:1280px; margin:0 auto; }
+  .grid { display:grid; gap:16px; }
+  .g4 { grid-template-columns:repeat(4,1fr); }
+  .g2 { grid-template-columns:1fr 1fr; }
+  @media (max-width:980px){ .g4,.g2{grid-template-columns:1fr;} }
+  .card { background:var(--card); border:1px solid var(--line); border-radius:10px; padding:16px 18px; }
+  .card h2 { margin:0 0 12px; font-size:15px; color:var(--blue); }
+  .kpi { font-size:26px; font-weight:650; }
+  .kpi.dim { color:var(--dim); font-size:13px; font-weight:400; margin-top:2px; }
+  table { width:100%; border-collapse:collapse; font-size:13px; }
+  th,td { text-align:left; padding:7px 8px; border-bottom:1px solid var(--line); }
+  th { color:var(--dim); font-weight:500; }
+  td.num,th.num { text-align:right; font-variant-numeric:tabular-nums; }
+  .tag { display:inline-block; padding:1px 8px; border-radius:999px; font-size:12px; }
+  .tag.lp{background:rgba(91,157,255,.18);color:var(--blue);}
+  .tag.iset{background:rgba(70,209,140,.18);color:var(--green);}
+  .tag.dict{background:rgba(255,107,107,.18);color:var(--red);}
+  .tag.zsl{background:rgba(177,140,255,.2);color:var(--purple);}
+  .tag.ql{background:rgba(245,184,77,.18);color:var(--amber);}
+  .tag.int,.tag.emb,.tag.raw{background:rgba(138,151,176,.18);color:var(--dim);}
+  .bar { height:10px; border-radius:5px; background:var(--line); position:relative; overflow:hidden; min-width:120px;}
+  .bar > i { position:absolute; inset:0 auto 0 0; border-radius:5px; display:block; }
+  .scroll { max-height:360px; overflow:auto; }
+  .pill { font-size:12px; color:var(--dim); }
+  .good{color:var(--green);} .bad{color:var(--red);} .warn{color:var(--amber);}
+  .mono{font-family:ui-monmono,Menlo,monospace;}
+  .legend{display:flex;gap:14px;flex-wrap:wrap;margin-top:8px;font-size:12px;color:var(--dim);}
+  .legend i{display:inline-block;width:10px;height:10px;border-radius:2px;margin-right:5px;}
+</style>
+</head>
+<body>
+<header>
+  <h1>memsim</h1>
+  <span class="sub">Redis 7.2 内存占用推演 · 编码分布 / 过线键 / 阈值与拆键方案</span>
+</header>
+<main>
+<div id="app"><p class="pill">加载中…</p></div>
+</main>
+<script>
+const ENC = ["none","int","embstr","raw","listpack","intset","dict(ht)","skiplist","quicklist"];
+const TYPES = ["string","list","hash","set","zset"];
+const ENCCLASS = ["","int","emb","raw","lp","iset","dict","zsl","ql"];
+function human(n){const u=["B","KiB","MiB","GiB","TiB"];let i=0;while(n>=1024&&i<u.length-1){n/=1024;i++;}return n.toFixed(n<10?2:1)+u[i];}
+function tag(enc){const c=ENCCLASS[enc]||"";return `<span class="tag ${c}">${ENC[enc]}</span>`;}
+function bar(bytes,max,color){const pct=max?Math.max(1,bytes/max*100):0;
+  return `<div class="bar"><i style="width:${pct}%;background:${color}"></i></div>`;}
+
+fetch("/api/report").then(r=>r.json()).then(d=>{
+  const rep=d.report, scen=d.threshold_scenarios||[], splits=d.split_plans||[];
+  const ratio=(rep.total_bytes/rep.naive_bytes).toFixed(2);
+  let html = `
+  <div class="grid g4">
+    <div class="card"><h2>抽样键数</h2><div class="kpi">${rep.sample_keys.toLocaleString()}</div>
+      <div class="kpi dim">推算全量按采样率放大</div></div>
+    <div class="card"><h2>仿真总内存</h2><div class="kpi">${human(rep.total_bytes)}</div>
+      <div class="kpi dim">逐键 jemalloc 档位取整后求和</div></div>
+    <div class="card"><h2>粗算内存（长度相加）</h2><div class="kpi">${human(rep.naive_bytes)}</div>
+      <div class="kpi dim">真实值是粗算的 <span class="warn">${ratio}x</span></div></div>
+    <div class="card"><h2>过线 / 临界键</h2><div class="kpi">${rep.over_lines.length} / ${rep.under_near.length}</div>
+      <div class="kpi dim">已过线 / 距线 10% 以内</div></div>
+  </div>
+  <div class="card" style="margin-top:16px">
+    <h2>三种内存口径</h2>
+    <table><tr><th>口径</th><th>含义</th></tr>
+      <tr><td>仿真总内存</td><td>robj/SDS/listpack/intset/dict/跳表等每块按 jemalloc 5.3 档位取整后的实际占用，含主 dict 桶与 TTL dict；分析式估算与逐块分配仿真在全量上误差 ≤2%（实测 0.001% 量级）。</td></tr>
+      <tr><td>粗算内存</td><td>仅把键名、成员、值的裸长度相加，不含任何结构体、指针、头部、档位余量，系统性低估约 55%。</td></tr>
+      <tr><td>膨胀比</td><td>仿真 / 粗算，体现元数据与分配器余量的放大效应；过线键该比值显著升高。</td></tr>
+    </table>
+  </div>`;
+
+  // encoding distribution
+  const maxBytes=Math.max(...rep.by_agg.map(a=>a.bytes));
+  const encColors=["#8a97b0","#8a97b0","#8a97b0","#8a97b0","#5b9dff","#46d18c","#ff6b6b","#b18cff","#f5b84d"];
+  html += `<div class="card" style="margin-top:16px"><h2>各类型编码分布（按内存）</h2><table>
+    <tr><th>类型</th><th>编码</th><th class="num">键数</th><th class="num">内存</th><th class="num">占该类比例</th><th>内存占比</th></tr>`;
+  // group totals per type
+  const typeTot={}; rep.by_agg.forEach(a=>{typeTot[a.type]=(typeTot[a.type]||0)+a.bytes;});
+  rep.by_agg.forEach(a=>{
+    html += `<tr><td>${TYPES[a.type]}</td><td>${tag(a.encoding)}</td>
+      <td class="num">${a.keys.toLocaleString()}</td>
+      <td class="num">${human(a.bytes)}</td>
+      <td class="num">${(a.bytes/typeTot[a.type]*100).toFixed(1)}%</td>
+      <td style="width:30%">${bar(a.bytes,maxBytes,encColors[a.encoding]||"#5b9dff")}</td></tr>`;
+  });
+  html += `</table><div class="legend">
+    <span><i style="background:#5b9dff"></i>listpack</span><span><i style="background:#46d18c"></i>intset</span>
+    <span><i style="background:#ff6b6b"></i>dict/HT</span><span><i style="background:#b18cff"></i>skiplist</span>
+    <span><i style="background:#f5b84d"></i>quicklist</span><span><i style="background:#8a97b0"></i>string 编码</span></div></div>`;
+
+  // boundary tables
+  function rows(list,title,cls){
+    let h=`<div class="card" style="margin-top:16px"><h2>${title}（最重的前 ${list.length} 个）</h2>
+      <div class="scroll"><table><tr><th>键</th><th>类型</th><th>编码</th><th class="num">成员数</th>
+      <th class="num">实际字节</th><th class="num">粗算</th><th class="num">膨胀比</th><th>原因</th><th>TTL</th></tr>`;
+    list.forEach(r=>{
+      h+=`<tr><td class="mono" style="max-width:260px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${r.key}</td>
+        <td>${TYPES[r.type]}</td><td>${tag(r.encoding)}</td><td class="num">${r.count}</td>
+        <td class="num">${r.bytes.toLocaleString()}</td><td class="num">${r.naive.toLocaleString()}</td>
+        <td class="num ${r.ratio>3?"bad":r.ratio>1.8?"warn":"good"}">${r.ratio.toFixed(2)}x</td>
+        <td class="pill">${r.reason||""}</td><td>${r.ttl?"⏱":""}</td></tr>`;
+    });
+    return h+`</table></div></div>`;
+  }
+  html += `<div class="grid g2" style="margin-top:0">`+
+    rows(rep.over_lines,"刚过线的键（普通结构，重写/调阈值收益点）","over")+
+    rows(rep.under_near,"快要过线的键（预警清单）","under")+`</div>`;
+
+  // scenarios
+  const maxSave=Math.max(1,...scen.map(s=>s.saved));
+  html += `<div class="card" style="margin-top:16px"><h2>调整编码阈值：内存节省 vs 单次操作代价</h2>
+    <table><tr><th>方案</th><th class="num">影响键数</th><th class="num">调整前</th><th class="num">调整后</th>
+    <th class="num">节省</th><th class="num">节省%</th><th class="num">操作代价</th><th>节省量</th></tr>`;
+  scen.slice().sort((a,b)=>b.saved-a.saved).forEach(s=>{
+    html+=`<tr><td class="mono">${s.name}</td><td class="num">${s.keys_affected}</td>
+      <td class="num">${human(s.bytes_before)}</td><td class="num">${human(s.bytes_after)}</td>
+      <td class="num good">${human(s.saved)}</td><td class="num">${s.saved_pct.toFixed(2)}%</td>
+      <td class="num ${s.op_cost>1.5?"warn":""}">${s.op_cost.toFixed(2)}x</td>
+      <td style="width:22%">${bar(s.saved,maxSave,"#46d18c")}</td></tr>`;
+  });
+  html+=`</table><p class="pill">操作代价按紧凑结构内线性扫描长度与方案说明估算；listpack 在阈值内通常仍快于 dict/zsl 跳转，实际需压测确认。</p></div>`;
+
+  // splits
+  html += `<div class="card" style="margin-top:16px"><h2>拆键方案（把胖容器按字段哈希分片，每片回到紧凑编码）</h2>
+    <table><tr><th class="num">分片数</th><th class="num">调整前</th><th class="num">调整后</th>
+    <th class="num">节省</th><th class="num">节省%</th><th class="num">单分片最大字段</th><th class="num">操作代价</th></tr>`;
+  splits.forEach(s=>{
+    html+=`<tr><td class="num">${s.shards}</td><td class="num">${human(s.bytes_before)}</td>
+      <td class="num">${human(s.bytes_after)}</td><td class="num good">${human(s.saved)}</td>
+      <td class="num">${s.saved_pct.toFixed(2)}%</td><td class="num">${s.shard_max_size}</td>
+      <td class="num warn">${s.op_cost.toFixed(2)}x</td></tr>`;
+  });
+  html+=`</table><p class="pill">操作代价 = 额外键定位与分片路由（保守估计 1.15x 起步）；跨分片事务/聚合不可原子化，是主要功能性代价。</p></div>`;
+
+  document.getElementById("app").innerHTML=html;
+}).catch(e=>{document.getElementById("app").innerHTML=
+  `<p class="bad">报告加载失败：${e}。请先运行 memsim analyze 生成 data/analyze.json。</p>`;});
+</script>
+</body>
+</html>

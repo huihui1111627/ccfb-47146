@@ -1,0 +1,4 @@
+/data/
+/memsim
+*.jsonl
+*.jsonl.gz
